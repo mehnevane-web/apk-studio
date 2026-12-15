@@ -1,0 +1,17 @@
+{
+  "accounts": [
+    {
+      "currency": "IQD",
+      "label": "FIB — دينار عراقي",
+      "beneficiary": "ALI NIZAR ABED ABED",
+      "iban": "IQ83FIQB001160892110001",
+      "swift": "FIQBIQBA001",
+      "bankName": "First Iraqi Bank (FIB)",
+      "bankAddress": "ARRASAT AL HENDIA - AL KARADA",
+      "country": "Iraq",
+      "instructions": "حوّل من تطبيق FIB أو أي بنك عراقي إلى رقم IBAN أعلاه، واكتب كود المرجع في خانة الملاحظات ثم أرسل الإثبات.",
+      "active": true
+    }
+  ],
+  "rates": { "IQD": 1310 }
+}
