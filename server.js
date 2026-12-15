@@ -6,8 +6,10 @@ const db = require('./lib/db'), mail = require('./lib/mail'), { PLANS } = requir
 const builder = require('./lib/builder');
 const { enqueue, BUILDS, PROJECTS, ALLOWED_PERMS } = builder;
 
-const PORT = +process.env.PORT || 3000, BASE = (process.env.BASE_URL || `http://localhost:${PORT}`).replace(/\/$/, '');
-const SECRET = process.env.JWT_SECRET || (console.warn('⚠ JWT_SECRET غير محدد: تم توليد مفتاح مؤقت'), crypto.randomBytes(32).toString('hex'));
+const PORT = +process.env.PORT || 3000;
+const RAW_BASE = process.env.BASE_URL || process.env.RENDER_EXTERNAL_URL || `http://localhost:${PORT}`;
+const BASE = String(RAW_BASE).replace(/\/$/, '');
+const SECRET = process.env.JWT_SECRET || (console.warn('⚠ JWT_SECRET غير محدد: ضع قيمة ثابتة في متغيرات البيئة'), crypto.randomBytes(32).toString('hex'));
 const STRIPE = process.env.STRIPE_SECRET_KEY, WHSEC = process.env.STRIPE_WEBHOOK_SECRET;
 const sha = s => crypto.createHash('sha256').update(s).digest('hex');
 const id = () => crypto.randomUUID();
@@ -18,6 +20,9 @@ app.use(helmet({ contentSecurityPolicy: { directives: {
   imgSrc: ["'self'", 'data:', 'https:'], connectSrc: ["'self'", 'https:'], frameSrc: ['https:'], fontSrc: ["'self'", 'https:', 'data:']
 } } }));
 app.use(cookieParser());
+
+// فحص صحة السيرفر للاستضافات السحابية
+app.get('/api/health', (req, res) => res.json({ ok: true, uptime: Math.floor(process.uptime()) }));
 
 // ---------- Stripe webhook (يحتاج raw body) ----------
 app.post('/api/stripe/webhook', express.raw({ type: '*/*' }), (req, res) => {
@@ -43,15 +48,18 @@ const err = (res, code, msg) => res.status(code).json({ error: msg });
 
 // ---------- Auth helpers ----------
 const pub = u => ({ id: u.id, name: u.name, email: u.email, role: u.role, plan: u.plan, createdAt: u.createdAt, verified: !!u.verified, verifyRequest: !!u.verifyRequest, owner: !!u.owner, planExpires: u.planExpires || null });
-function setCookie(res, u) {
+function isHttpsReq(req) {
+  return BASE.startsWith('https://') || req.secure || req.headers['x-forwarded-proto'] === 'https';
+}
+function setCookie(res, u, req) {
   const t = jwt.sign({ id: u.id }, SECRET, { expiresIn: '14d' });
-  res.cookie('token', t, { httpOnly: true, sameSite: 'strict', secure: BASE.startsWith('https'), maxAge: 14 * 864e5 });
+  res.cookie('token', t, { httpOnly: true, sameSite: 'lax', secure: req ? isHttpsReq(req) : BASE.startsWith('https://'), maxAge: 14 * 864e5 });
 }
 function auth(req, res, next) {
   try {
     const u = db.users.find(x => x.id === jwt.verify(req.cookies.token, SECRET).id);
     if (!u || u.banned) throw 0;
-    if (u.planExpires && u.planExpires < Date.now() && u.plan !== 'free') { u.plan = 'free'; u.planExpires = null; db.save(); } // انتهاء الاشتراك
+    if (u.planExpires && u.planExpires < Date.now() && u.plan !== 'free') { u.plan = 'free'; u.planExpires = null; db.save(); }
     req.user = u; next();
   } catch { err(res, 401, 'يرجى تسجيل الدخول'); }
 }
@@ -67,14 +75,14 @@ app.post('/api/register', authLimiter, async (req, res) => {
   if (db.users.some(u => u.email === em)) return err(res, 409, 'البريد مسجل مسبقاً');
   const u = { id: id(), name: name.trim(), email: em, hash: await bcrypt.hash(password, 11), plan: 'free', createdAt: Date.now(),
     role: (!db.users.length || em === (process.env.ADMIN_EMAIL || '').toLowerCase()) ? 'admin' : 'user' };
-  db.users.push(u); db.save(); setCookie(res, u); res.json(pub(u));
+  db.users.push(u); db.save(); setCookie(res, u, req); res.json(pub(u));
 });
 app.post('/api/login', authLimiter, async (req, res) => {
   const { email, password } = req.body || {};
   const u = db.users.find(x => x.email === String(email || '').toLowerCase());
   if (!u || !(await bcrypt.compare(String(password || ''), u.hash))) return err(res, 401, 'بيانات الدخول غير صحيحة');
   if (u.banned) return err(res, 403, 'الحساب موقوف');
-  setCookie(res, u); res.json(pub(u));
+  setCookie(res, u, req); res.json(pub(u));
 });
 app.post('/api/logout', (req, res) => { res.clearCookie('token'); res.json({ ok: true }); });
 app.get('/api/me', auth, (req, res) => res.json(pub(req.user)));
@@ -88,7 +96,7 @@ app.post('/api/forgot', authLimiter, async (req, res) => {
     const link = `${BASE}/?reset=${token}`;
     mail.send(u.email, 'استعادة كلمة المرور', `<p>مرحباً ${u.name}،</p><p>اضغط الرابط لتعيين كلمة مرور جديدة (صالح لساعة):</p><p><a href="${link}">${link}</a></p><p>إن لم تطلب ذلك تجاهل الرسالة.</p>`).catch(e => console.error('mail', e.message));
   }
-  res.json({ ok: true }); // نفس الرد دائماً لمنع كشف الحسابات
+  res.json({ ok: true });
 });
 app.post('/api/reset', authLimiter, async (req, res) => {
   const { token, password } = req.body || {};
@@ -126,7 +134,7 @@ function saveSource(pid, file) {
     let total = 0;
     for (const e of entries) {
       const rel = e.entryName.replace(/\\/g, '/').slice(strip.length), out = path.resolve(tmp, rel);
-      if (!out.startsWith(path.resolve(tmp) + path.sep)) continue; // حماية Zip-Slip
+      if (!out.startsWith(path.resolve(tmp) + path.sep)) continue;
       if ((total += e.header.size) > 200 * 1024 * 1024) throw new Error('حجم المشروع بعد الفك كبير جداً');
       fs.mkdirSync(path.dirname(out), { recursive: true }); fs.writeFileSync(out, e.getData());
     }
@@ -250,8 +258,7 @@ app.put('/api/admin/settings', auth, admin, (req, res) => {
   db.save(); res.json(db.settings);
 });
 
-
-// ---------- المتجر والتواصل (نشر، إعجابات، متابعة، توثيق) ----------
+// ---------- المتجر والتواصل ----------
 const CATS = ['games', 'tools', 'education', 'shopping', 'social', 'entertainment', 'other'];
 const optAuth = (req, res, next) => { try { const u = db.users.find(x => x.id === jwt.verify(req.cookies.token, SECRET).id); if (u && !u.banned) req.user = u; } catch {} next(); };
 const latestApk = pid => db.builds.filter(b => b.projectId === pid && b.apk).sort((a, b) => b.createdAt - a.createdAt)[0];
@@ -334,8 +341,7 @@ app.post('/api/admin/projects/:id/unpublish', auth, admin, (req, res) => {
   p.published = false; db.reports = db.reports.filter(r => r.projectId !== p.id); db.save(); res.json({ ok: true });
 });
 
-
-// ---------- مراجعة التطبيقات (للمدير/المالك) ----------
+// ---------- مراجعة التطبيقات ----------
 function wipeProject(p) {
   for (const b of db.builds.filter(b => b.projectId === p.id)) fs.rmSync(path.join(BUILDS, b.id), { recursive: true, force: true });
   db.builds = db.builds.filter(b => b.projectId !== p.id); db.likes = db.likes.filter(l => l.projectId !== p.id);
@@ -368,29 +374,26 @@ app.post('/api/admin/apps/:id/reject', auth, admin, (req, res) => {
 });
 app.delete('/api/admin/apps/:id', auth, admin, (req, res) => { const p = appById(req, res); if (!p) return; wipeProject(p); res.json({ ok: true }); });
 
-async function seedOwner() { // يُنشأ حساب المالك من .env (لا توجد كلمات مرور داخل الكود)
+async function seedOwner() {
   const em = (process.env.ADMIN_EMAIL || '').trim().toLowerCase(), pw = process.env.ADMIN_PASSWORD;
   if (!em) return;
   let u = db.users.find(x => x.email === em);
   if (!u) {
-    if (!pw || pw.length < 8) return console.warn('⚠ ضع ADMIN_PASSWORD (8 أحرف+) في .env لإنشاء حساب المالك');
+    if (!pw || pw.length < 8) return console.warn('⚠ ضع ADMIN_PASSWORD (8 أحرف+) في متغيرات البيئة لإنشاء حساب المالك');
     u = { id: id(), name: 'المالك', email: em, hash: await bcrypt.hash(pw, 11), createdAt: Date.now() }; db.users.push(u);
     console.log('✔ تم إنشاء حساب المالك:', em);
   }
   Object.assign(u, { role: 'admin', owner: true, verified: true, verifyRequest: false, banned: false, plan: 'business' }); db.save();
 }
 
-
-// ---------- تفعيل الخطة بعد تأكيد الدفع ----------
 function grantPlan(pay) {
   const u = db.users.find(x => x.id === pay.userId); pay.status = 'paid'; pay.paidAt = Date.now();
   if (u && !u.owner) { const base = u.plan === pay.plan && u.planExpires > Date.now() ? u.planExpires : Date.now(); u.plan = pay.plan; u.planExpires = base + 30 * 864e5; }
   db.save();
 }
-app.get('/api/admin/payments', auth, admin, (req, res) => res.json(db.payments.slice(-50).reverse().map(p => ({ id: p.id, email: db.users.find(u => u.id === p.userId)?.email, plan: p.plan, amount: p.amount, status: p.status, createdAt: p.createdAt }))));
+app.get('/api/admin/payments', auth, admin, (req, res) => res.json(db.payments.slice(-50).reverse().map(p => ({ id: p.id, email: db.users.find(u => u.id === p.userId)?.email, plan: p.plan, amount: p.amount, currency: p.currency || 'USD', status: p.status, createdAt: p.createdAt }))));
 
-
-// ---------- التحويل البنكي الدولي (IBAN / SWIFT / بنك وسيط) بأي عملة ----------
+// ---------- التحويل البنكي الدولي ----------
 const PROOFS = path.join(db.DATA, 'proofs'); fs.mkdirSync(PROOFS, { recursive: true });
 const ZERO_DEC = new Set(['JPY', 'KRW', 'VND', 'CLP', 'ISK', 'UGX', 'XOF', 'XAF', 'PYG', 'RWF']);
 const bankCfg = () => (db.settings.bank ||= { accounts: [], rates: { USD: 1 } });
@@ -407,7 +410,7 @@ function ibanOk(s) {
 function cleanAccount(b, old = {}) {
   const cur = T(b.currency, 3).toUpperCase(); if (!/^[A-Z]{3}$/.test(cur)) throw new Error('رمز العملة 3 أحرف مثل USD');
   const iban = T(b.iban, 40).replace(/\s+/g, '').toUpperCase();
-  if (iban && !ibanOk(iban)) throw new Error('رقم IBAN غير صحيح (فشل التحقق من الرقم)');
+  if (iban && !ibanOk(iban)) throw new Error('رقم IBAN غير صحيح');
   if (!T(b.beneficiary)) throw new Error('اسم المستفيد مطلوب');
   if (!iban && !T(b.accountNumber)) throw new Error('أدخل IBAN أو رقم الحساب');
   const sw = v => T(v, 11).toUpperCase().replace(/\s/g, '');
@@ -443,7 +446,7 @@ app.post('/api/bank/:id/proof', auth, up.single('file'), (req, res) => {
   Object.assign(pay, { senderName: T(req.body.senderName, 80), transferRef, note: T(req.body.note, 300), status: 'submitted', submittedAt: Date.now() });
   db.save(); res.json(bview(pay));
 });
-function seedBank() { // يضيف الحسابات من seed/bank.json مرة واحدة فقط (يمكنك تعديلها/حذفها بعدها من لوحة الإدارة)
+function seedBank() {
   try {
     const c = bankCfg(), f = path.join(__dirname, 'seed', 'bank.json'); if (c.seedDone || !fs.existsSync(f)) return;
     const s = JSON.parse(fs.readFileSync(f, 'utf8'));
@@ -452,7 +455,6 @@ function seedBank() { // يضيف الحسابات من seed/bank.json مرة و
     c.seedDone = true; db.save();
   } catch (e) { console.warn('⚠ seed/bank.json:', e.message); }
 }
-// إدارة: الحسابات وأسعار الصرف وتأكيد الحوالات
 app.get('/api/admin/bank', auth, admin, (req, res) => res.json(bankCfg()));
 app.post('/api/admin/bank/accounts', auth, admin, (req, res) => {
   try {
@@ -461,7 +463,7 @@ app.post('/api/admin/bank/accounts', auth, admin, (req, res) => {
   } catch (e) { err(res, 400, e.message); }
 });
 app.delete('/api/admin/bank/accounts/:id', auth, admin, (req, res) => { const c = bankCfg(); c.accounts = c.accounts.filter(a => a.id !== req.params.id); db.save(); res.json({ ok: true }); });
-app.put('/api/admin/bank/rates', auth, admin, (req, res) => { // أسطر: EUR=0.92  (عدد الوحدات مقابل 1 دولار)
+app.put('/api/admin/bank/rates', auth, admin, (req, res) => {
   const rates = { USD: 1 };
   for (const line of String(req.body?.text || '').split(/[\n,;]+/)) {
     const m = line.trim().match(/^([A-Za-z]{3})\s*[=: ]\s*([\d.]+)$/); if (!m) { if (line.trim()) return err(res, 400, 'سطر غير صالح: ' + line.trim().slice(0, 30)); continue; }
